@@ -232,6 +232,25 @@ func muxSkipTextJunk(r *bufio.Reader, pend []byte) []byte {
 
 // muxPeek membaca sampai n byte (atau sampai timeout singkat) tanpa
 // menghilangkan data — hasilnya ikut dikirim ke upstream.
+// muxIsHTTPStart melaporkan apakah byte awal terlihat seperti awal request
+// HTTP ("GET ", "POST", "HEAD", ...).
+func muxIsHTTPStart(b []byte) bool {
+	if len(b) < 3 {
+		return false
+	}
+	switch {
+	case bytes.HasPrefix(b, []byte("GET ")),
+		bytes.HasPrefix(b, []byte("POST")),
+		bytes.HasPrefix(b, []byte("PUT ")),
+		bytes.HasPrefix(b, []byte("HEAD")),
+		bytes.HasPrefix(b, []byte("PATC")),
+		bytes.HasPrefix(b, []byte("DELE")),
+		bytes.HasPrefix(b, []byte("OPTI")):
+		return true
+	}
+	return false
+}
+
 func muxPeek(r *bufio.Reader, n int) []byte {
 	buf := make([]byte, 0, n)
 	for len(buf) < n {
@@ -461,11 +480,37 @@ func muxHandle(down net.Conn, cfg muxConfig) {
 	if len(pre) > 0 && muxIsText(pre) {
 		pre = muxSkipTextJunk(r, pre)
 	}
-	// Magic bisa terbuang penuh (pre kosong). Byte berikutnya tetap harus
-	// dibaca untuk menentukan tujuan, kalau tidak SSH akan dianggap Xray.
+
+	// 3b. Setelah magic, klien Xray httpupgrade mengirim request ASLI-nya
+	// sendiri ("GET /path HTTP/1.1 ..."). Header itu harus dibuang: kita sudah
+	// mengirim 101 dan akan menyusun request baru ke Xray. Path-nya dipakai
+	// sebagai petunjuk routing.
 	if len(pre) == 0 {
-		// Batas waktu singkat: klien SSH mengirim banner duluan, tapi jangan
-		// sampai menggantung kalau ternyata diam.
+		_ = down.SetReadDeadline(time.Now().Add(2 * time.Second))
+		pre = muxPeek(r, 4)
+		_ = down.SetReadDeadline(time.Time{})
+	}
+	if muxIsHTTPStart(pre) {
+		hdr, herr := muxReadHeaders(r)
+		if herr == nil {
+			if inner, perr := http.ReadRequest(bufio.NewReader(bytes.NewReader(hdr))); perr == nil {
+				// Path dari klien asli menang atas path payload kamuflase.
+				if inner.URL.Path != "" && inner.URL.Path != "/" {
+					req.URL.Path = inner.URL.Path
+				}
+				if inner.Host != "" {
+					req.Host = inner.Host
+				}
+				if v := inner.Header.Get("X-Forwarded-For"); v != "" {
+					req.Header.Set("X-Forwarded-For", v)
+				}
+			}
+		}
+		pre = nil
+	}
+
+	// Byte berikutnya menentukan tujuan (SSH vs Xray).
+	if len(pre) == 0 {
 		_ = down.SetReadDeadline(time.Now().Add(2 * time.Second))
 		pre = muxPeek(r, 32)
 		_ = down.SetReadDeadline(time.Time{})
