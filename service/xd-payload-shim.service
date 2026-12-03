@@ -1,0 +1,17 @@
+[Unit]
+Description=XD Payload Shim (HTTPUpgrade + payload custom + SSH-WS)
+After=network.target xray.service dropbear.service
+Wants=xray.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/xd-payload-shim.env
+ExecStart=/usr/local/bin/xd-payload-shim
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
